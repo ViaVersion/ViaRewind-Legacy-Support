@@ -1,5 +1,3 @@
-import de.florianreuth.baseproject.viaRelease
-
 plugins {
     `java-library`
     alias(libs.plugins.hangar.publish)
