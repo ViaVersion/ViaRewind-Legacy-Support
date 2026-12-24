@@ -19,6 +19,7 @@
 package com.viaversion.viarewind.legacysupport.feature;
 
 import com.viaversion.viarewind.legacysupport.BukkitPlugin;
+import com.viaversion.viarewind.legacysupport.util.FoliaScheduler;
 import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
 import java.lang.reflect.Method;
@@ -84,17 +85,22 @@ public class BlockPlaceSoundEmulator implements Listener {
     }
 
     private static void playSound(final Location loc, final Sound sound, final float volume, final float pitch) {
-        Bukkit.getOnlinePlayers().stream()
-            .filter(p -> p.getWorld() == loc.getWorld())
-            .filter(p -> p.getLocation().distanceSquared(loc) < (double) 16 * (double) 16)
-            .filter(p -> Via.getAPI().getPlayerVersion(p) <= 47)
-            .forEach(p -> {
-                if (isSoundCategory) {
-                    p.playSound(loc, sound, SoundCategory.valueOf("PLAYERS"), volume, pitch);
-                } else {
-                    p.playSound(loc, sound, volume, pitch);
+        final BukkitPlugin plugin = BukkitPlugin.getInstance();
+        final Location soundLocation = loc.clone();
+        FoliaScheduler.runGlobal(plugin, () -> Bukkit.getOnlinePlayers().forEach(player ->
+            FoliaScheduler.runEntity(plugin, player, () -> {
+                if (!player.isOnline() || player.getWorld() != soundLocation.getWorld()
+                    || player.getLocation().distanceSquared(soundLocation) >= (double) 16 * (double) 16
+                    || Via.getAPI().getPlayerVersion(player) > 47) {
+                    return;
                 }
-            });
+                if (isSoundCategory) {
+                    player.playSound(soundLocation, sound, SoundCategory.valueOf("PLAYERS"), volume, pitch);
+                } else {
+                    player.playSound(soundLocation, sound, volume, pitch);
+                }
+            })
+        ));
     }
 
     // 1.8.8 -> 1.16.5

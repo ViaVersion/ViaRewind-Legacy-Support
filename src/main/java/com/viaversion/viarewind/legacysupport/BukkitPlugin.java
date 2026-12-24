@@ -26,6 +26,7 @@ import com.viaversion.viarewind.legacysupport.feature.BrewingInteractionEmulator
 import com.viaversion.viarewind.legacysupport.feature.ElytraVelocityEmulator;
 import com.viaversion.viarewind.legacysupport.feature.EnchantingGuiEmulator;
 import com.viaversion.viarewind.legacysupport.feature.SlimeBounceEmulator;
+import com.viaversion.viarewind.legacysupport.util.FoliaScheduler;
 import com.viaversion.viarewind.legacysupport.versioninfo.VersionInformer;
 import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
@@ -46,7 +47,7 @@ public class BukkitPlugin extends JavaPlugin {
 
         if (Via.getManager().getInjector().lateProtocolVersionSetting()) {
             // Enable in the next tick
-            Via.getPlatform().runSync(this::enable, 1);
+            FoliaScheduler.runGlobalLater(this, this::enable, 1L);
         } else {
             enable();
         }
