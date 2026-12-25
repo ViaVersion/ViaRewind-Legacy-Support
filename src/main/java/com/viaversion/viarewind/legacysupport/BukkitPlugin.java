@@ -99,6 +99,9 @@ public class BukkitPlugin extends JavaPlugin {
         if (serverProtocol.newerThanOrEqualTo(ProtocolVersion.v1_14_4) && config.getBoolean("carpet-fix")) {
             BlockCollisionChanges.fixCarpet(getLogger(), serverProtocol);
         }
+        if (serverProtocol.newerThanOrEqualTo(ProtocolVersion.v1_13) && config.getBoolean("glass-pane-fix")) {
+            BlockCollisionChanges.fixGlassPanes(getLogger(), serverProtocol);
+        }
         if (config.getBoolean("versioninfo.active")) {
             new VersionInformer(BukkitPlugin.this, config);
         }
