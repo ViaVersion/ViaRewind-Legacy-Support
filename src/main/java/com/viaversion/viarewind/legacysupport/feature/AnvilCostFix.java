@@ -18,10 +18,9 @@
 package com.viaversion.viarewind.legacysupport.feature;
 
 import com.viaversion.viarewind.legacysupport.BukkitPlugin;
+import com.viaversion.viarewind.legacysupport.util.FoliaScheduler;
 import com.viaversion.viarewind.legacysupport.util.NMSUtil;
 import java.util.logging.Level;
-import org.bukkit.Bukkit;
-import org.bukkit.entity.HumanEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -34,12 +33,11 @@ public class AnvilCostFix implements Listener {
     public void onInventoryClickEvent(InventoryClickEvent event) {
         Inventory inventory = event.getInventory();
 
-        if (inventory instanceof AnvilInventory) {
-            Bukkit.getScheduler().runTaskLater(BukkitPlugin.getInstance(), () -> {
-                for (HumanEntity entity : inventory.getViewers()) {
-                    if (entity instanceof Player) {
-                        refreshAnvilInventoryPlayer((Player) entity);
-                    }
+        if (inventory instanceof AnvilInventory && event.getWhoClicked() instanceof Player) {
+            final Player player = (Player) event.getWhoClicked();
+            FoliaScheduler.runEntityLater(BukkitPlugin.getInstance(), player, () -> {
+                if (player.getOpenInventory().getTopInventory() instanceof AnvilInventory) {
+                    refreshAnvilInventoryPlayer(player);
                 }
             }, 1L);
         }

@@ -15,6 +15,9 @@ lily-pad-fix: true
 # Fix the carpet bounding box to prevent 1.7 clients from glitching on 1.14+ servers
 carpet-fix: true
 #
+# Fixes the glass pane collision shape to prevent clients lower than 1.9 from glitching
+glass-pane-fix: true
+#
 # Fix the ladder bounding box to prevent clients lower than 1.9 from glitching
 ladder-fix: true
 #

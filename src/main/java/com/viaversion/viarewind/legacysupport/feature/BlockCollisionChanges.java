@@ -21,15 +21,24 @@ package com.viaversion.viarewind.legacysupport.feature;
 import com.viaversion.viarewind.legacysupport.util.NMSUtil;
 import com.viaversion.viarewind.legacysupport.util.ReflectionUtil;
 import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.bukkit.Bukkit;
+import org.bukkit.Material;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.MultipleFacing;
 
 import static com.viaversion.viarewind.legacysupport.util.NMSUtil.getNMSBlockClass;
 import static com.viaversion.viarewind.legacysupport.util.ReflectionUtil.getFieldAccessible;
@@ -58,6 +67,297 @@ public class BlockCollisionChanges {
         } catch (Exception ex) {
             logger.log(Level.SEVERE, "Could not fix carpet bounding box.", ex);
         }
+    }
+
+    public static void fixGlassPanes(final Logger logger, final ProtocolVersion serverVersion) {
+        try {
+            final Class<?> blockClass = getNMSBlockClass("Block");
+            final Map<Object, BlockData> paneBlocks = new IdentityHashMap<>();
+            int paneMaterials = 0;
+
+            for (Material material : Material.values()) {
+                if (!material.name().endsWith("_PANE")) {
+                    continue;
+                }
+                paneMaterials++;
+
+                try {
+                    final BlockData blockData = Bukkit.createBlockData(material);
+                    final Object paneBlock = getPaneBlock(blockData, blockClass);
+                    if (paneBlock != null) {
+                        paneBlocks.putIfAbsent(paneBlock, blockData);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // This material is not available on this server version.
+                }
+            }
+
+            if (paneBlocks.isEmpty()) {
+                throw new IllegalStateException("Could not find NMS glass pane blocks (checked " + paneMaterials + " materials)");
+            }
+
+            for (Map.Entry<Object, BlockData> pane : paneBlocks.entrySet()) {
+                if (!replacePaneShapes(pane.getKey(), pane.getValue(), serverVersion, blockClass)) {
+                    throw new IllegalStateException("Could not adjust glass pane shapes for " + pane.getKey().getClass().getName());
+                }
+            }
+            logger.info("Adjusted glass pane collision shapes for " + paneBlocks.size() + " block types.");
+        } catch (Exception ex) {
+            logger.log(Level.SEVERE, "Could not fix glass pane collision shapes.", ex);
+        }
+    }
+
+    private static Object[] createLegacyPaneShapes(final Object paneBlock, final BlockData paneData,
+                                                   final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
+        final boolean newerThan1_17 = serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17);
+        final Class<?> voxelShapesClass = newerThan1_17
+            ? Class.forName("net.minecraft.world.phys.shapes.Shapes")
+            : getNMSBlockClass("VoxelShapes");
+        Method boxMethod = ReflectionUtil.findMethod(voxelShapesClass, new String[]{"box", "a"}, double.class, double.class, double.class, double.class, double.class, double.class);
+        if (boxMethod == null) {
+            boxMethod = ReflectionUtil.findMethod(blockClass, new String[]{"box", "a"}, double.class, double.class, double.class, double.class, double.class, double.class);
+        }
+        if (boxMethod == null) {
+            throw new IllegalStateException("Could not find a voxel shape box factory");
+        }
+        boxMethod.setAccessible(true);
+
+        final Class<?> voxelShapeClass = boxMethod.getReturnType();
+        final Method orMethod = ReflectionUtil.findMethod(voxelShapesClass, new String[]{"or", "a"}, voxelShapeClass, voxelShapeClass);
+        if (orMethod == null) {
+            throw new IllegalStateException("Could not find a voxel shape union method");
+        }
+        orMethod.setAccessible(true);
+
+        final Method getState = ReflectionUtil.findMethod(paneData.getClass(), new String[]{"getState"});
+        if (getState == null) {
+            throw new IllegalStateException("Could not get the NMS state from glass pane block data");
+        }
+        getState.setAccessible(true);
+        final Object defaultState = getState.invoke(paneData);
+        final Method getAabbIndex = findPaneAabbIndexMethod(paneBlock.getClass(), defaultState);
+        final Object[] shapes = new Object[16];
+
+        if (!(paneData instanceof MultipleFacing multipleFacing)) {
+            throw new IllegalStateException("Glass pane block data does not expose connection faces");
+        }
+        final Set<BlockFace> allowedFaces = multipleFacing.getAllowedFaces();
+        final BlockFace[] faces = {BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST};
+
+        for (int mask = 0; mask < shapes.length; mask++) {
+            final BlockData stateData = paneData.clone();
+            if (!(stateData instanceof MultipleFacing connections)) {
+                throw new IllegalStateException("Could not clone glass pane connection data");
+            }
+            final boolean[] connected = new boolean[faces.length];
+            for (int i = 0; i < faces.length; i++) {
+                if (!allowedFaces.contains(faces[i])) {
+                    throw new IllegalStateException("Missing glass pane connection face " + faces[i]);
+                }
+                connected[i] = (mask & 1 << i) != 0;
+                connections.setFace(faces[i], connected[i]);
+            }
+
+            final Object state = getState.invoke(stateData);
+            final int index = ((Number) getAabbIndex.invoke(paneBlock, state)).intValue();
+            if (index < 0 || index >= shapes.length || shapes[index] != null) {
+                throw new IllegalStateException("Invalid or duplicate glass pane collision index " + index);
+            }
+            shapes[index] = createLegacyPaneShape(connected, boxMethod, orMethod);
+        }
+
+        for (Object shape : shapes) {
+            if (shape == null) {
+                throw new IllegalStateException("Could not create all glass pane collision states");
+            }
+        }
+        return shapes;
+    }
+
+    private static Method findPaneAabbIndexMethod(final Class<?> paneClass, final Object state) {
+        Method fallback = null;
+        for (Class<?> blockType = paneClass; blockType != null; blockType = blockType.getSuperclass()) {
+            for (Method method : blockType.getDeclaredMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 1
+                    || !method.getParameterTypes()[0].isInstance(state)
+                    || (method.getReturnType() != int.class && method.getReturnType() != Integer.class)) {
+                    continue;
+                }
+                if (method.getName().equals("getAABBIndex") || method.getName().equals("getBoundingBoxIndex") || method.getName().equals("a")) {
+                    method.setAccessible(true);
+                    return method;
+                }
+                if (fallback == null) {
+                    fallback = method;
+                }
+            }
+        }
+        if (fallback != null) {
+            fallback.setAccessible(true);
+            return fallback;
+        }
+        throw new IllegalStateException("Could not find the glass pane collision state index method");
+    }
+
+    private static Object createLegacyPaneShape(final boolean[] connected, final Method boxMethod,
+                                                final Method orMethod) throws ReflectiveOperationException {
+        final boolean north = connected[0];
+        final boolean east = connected[1];
+        final boolean south = connected[2];
+        final boolean west = connected[3];
+        final boolean anyConnection = north || east || south || west;
+        Object shape = null;
+
+        if ((!west || !east) && anyConnection) {
+            if (west) {
+                shape = addPaneBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 0.5D, 1.0D, 0.5625D);
+            } else if (east) {
+                shape = addPaneBox(shape, boxMethod, orMethod, 0.5D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
+            }
+        } else {
+            shape = addPaneBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
+        }
+
+        if ((!north || !south) && anyConnection) {
+            if (north) {
+                shape = addPaneBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 0.5D);
+            } else if (south) {
+                shape = addPaneBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.5D, 0.5625D, 1.0D, 1.0D);
+            }
+        } else {
+            shape = addPaneBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 1.0D);
+        }
+
+        return shape;
+    }
+
+    private static Object addPaneBox(final Object shape, final Method boxMethod, final Method orMethod,
+                                     final double minX, final double minY, final double minZ,
+                                     final double maxX, final double maxY, final double maxZ) throws ReflectiveOperationException {
+        final Object box = boxMethod.invoke(null, minX, minY, minZ, maxX, maxY, maxZ);
+        return shape == null ? box : orMethod.invoke(null, shape, box);
+    }
+
+    private static Object getPaneBlock(final BlockData blockData, final Class<?> blockClass) throws ReflectiveOperationException {
+        final Method getState = ReflectionUtil.findMethod(blockData.getClass(), new String[]{"getState"});
+        if (getState != null) {
+            getState.setAccessible(true);
+            final Object state = getState.invoke(blockData);
+            if (state != null) {
+                final Object block = getBlockFromState(state, blockClass);
+                if (block != null) {
+                    return block;
+                }
+            }
+        }
+
+        for (Class<?> dataClass = blockData.getClass(); dataClass != null; dataClass = dataClass.getSuperclass()) {
+            for (Field dataField : dataClass.getDeclaredFields()) {
+                if (Modifier.isStatic(dataField.getModifiers())) {
+                    continue;
+                }
+                dataField.setAccessible(true);
+                final Object state = dataField.get(blockData);
+                if (state == null) {
+                    continue;
+                }
+
+                final Object block = getBlockFromState(state, blockClass);
+                if (block != null) {
+                    return block;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Object getBlockFromState(final Object state, final Class<?> blockClass) throws ReflectiveOperationException {
+        final Method getBlock = ReflectionUtil.findMethod(state.getClass(), new String[]{"getBlock"});
+        if (getBlock != null) {
+            getBlock.setAccessible(true);
+            final Object block = getBlock.invoke(state);
+            if (blockClass.isInstance(block)) {
+                return block;
+            }
+        }
+
+        for (Class<?> stateClass = state.getClass(); stateClass != null; stateClass = stateClass.getSuperclass()) {
+            for (Method stateMethod : stateClass.getDeclaredMethods()) {
+                if (Modifier.isStatic(stateMethod.getModifiers()) || stateMethod.getParameterCount() != 0
+                    || !blockClass.isAssignableFrom(stateMethod.getReturnType())) {
+                    continue;
+                }
+                stateMethod.setAccessible(true);
+                final Object block = stateMethod.invoke(state);
+                if (blockClass.isInstance(block)) {
+                    return block;
+                }
+            }
+            for (Field stateField : stateClass.getDeclaredFields()) {
+                if (Modifier.isStatic(stateField.getModifiers()) || !blockClass.isAssignableFrom(stateField.getType())) {
+                    continue;
+                }
+                stateField.setAccessible(true);
+                final Object block = stateField.get(state);
+                if (blockClass.isInstance(block)) {
+                    return block;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean replacePaneShapes(final Object paneBlock, final BlockData paneData,
+                                             final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
+        boolean updated = false;
+        boolean collisionShapesUpdated = false;
+        final Object[] legacyShapes = createLegacyPaneShapes(paneBlock, paneData, serverVersion, blockClass);
+        final Method getState = ReflectionUtil.findMethod(paneData.getClass(), new String[]{"getState"});
+        getState.setAccessible(true);
+        final Object defaultState = getState.invoke(paneData);
+        final Method getAabbIndex = findPaneAabbIndexMethod(paneBlock.getClass(), defaultState);
+
+        for (Class<?> blockType = paneBlock.getClass(); blockType != null; blockType = blockType.getSuperclass()) {
+            for (Field field : blockType.getDeclaredFields()) {
+                if (field.getType().isArray() && field.getType().getComponentType().getSimpleName().contains("VoxelShape")) {
+                    final boolean collisionShapeField = field.getName().contains("collision");
+                    if (serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17) && !collisionShapeField) {
+                        continue;
+                    }
+                    field.setAccessible(true);
+                    final Object shapes = field.get(Modifier.isStatic(field.getModifiers()) ? null : paneBlock);
+                    if (shapes != null && Array.getLength(shapes) >= legacyShapes.length) {
+                        for (int i = 0; i < legacyShapes.length; i++) {
+                            Array.set(shapes, i, legacyShapes[i]);
+                        }
+                        updated = true;
+                        collisionShapesUpdated |= collisionShapeField;
+                    }
+                } else if (serverVersion.newerThanOrEqualTo(ProtocolVersion.v26_1)
+                    && field.getName().toLowerCase().contains("collision") && Function.class.isAssignableFrom(field.getType())) {
+                    field.setAccessible(true);
+                    final Object fieldOwner = Modifier.isStatic(field.getModifiers()) ? null : paneBlock;
+                    final Object value = field.get(fieldOwner);
+                    if (value instanceof Function<?, ?>) {
+                        final Function<Object, Object> replacement = state -> {
+                            try {
+                                final int index = ((Number) getAabbIndex.invoke(paneBlock, state)).intValue();
+                                if (index < 0 || index >= legacyShapes.length) {
+                                    throw new IllegalStateException("Invalid glass pane collision state index " + index);
+                                }
+                                return legacyShapes[index];
+                            } catch (ReflectiveOperationException ex) {
+                                throw new IllegalStateException("Could not read glass pane connections", ex);
+                            }
+                        };
+                        field.set(fieldOwner, replacement);
+                        updated = true;
+                        collisionShapesUpdated = true;
+                    }
+                }
+            }
+        }
+        return serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17) ? collisionShapesUpdated : updated;
     }
 
     public static void fixLadder(final Logger logger, final ProtocolVersion serverVersion) {
