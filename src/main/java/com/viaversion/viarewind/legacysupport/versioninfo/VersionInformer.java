@@ -19,6 +19,7 @@
 package com.viaversion.viarewind.legacysupport.versioninfo;
 
 import com.viaversion.viarewind.legacysupport.BukkitPlugin;
+import com.viaversion.viarewind.legacysupport.util.FoliaScheduler;
 import com.viaversion.viaversion.api.Via;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
@@ -52,7 +53,9 @@ public class VersionInformer implements Listener {
                 ticks = 6000;
             }
 
-            Bukkit.getScheduler().runTaskTimer(plugin, () -> Bukkit.getOnlinePlayers().forEach(this::inform), ticks, ticks);
+            FoliaScheduler.runGlobalTimer(plugin, () -> Bukkit.getOnlinePlayers().forEach(player ->
+                FoliaScheduler.runEntity(plugin, player, () -> inform(player))
+            ), ticks, ticks);
         }
     }
 
@@ -66,6 +69,6 @@ public class VersionInformer implements Listener {
 
     @EventHandler
     public void onJoin(PlayerJoinEvent e) {
-        inform(e.getPlayer());
+        FoliaScheduler.runEntity(BukkitPlugin.getInstance(), e.getPlayer(), () -> inform(e.getPlayer()));
     }
 }

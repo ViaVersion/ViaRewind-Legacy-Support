@@ -21,15 +21,25 @@ package com.viaversion.viarewind.legacysupport.feature;
 import com.viaversion.viarewind.legacysupport.util.NMSUtil;
 import com.viaversion.viarewind.legacysupport.util.ReflectionUtil;
 import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.bukkit.Bukkit;
+import org.bukkit.Material;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.MultipleFacing;
 
 import static com.viaversion.viarewind.legacysupport.util.NMSUtil.getNMSBlockClass;
 import static com.viaversion.viarewind.legacysupport.util.ReflectionUtil.getFieldAccessible;
@@ -58,6 +68,358 @@ public class BlockCollisionChanges {
         } catch (Exception ex) {
             logger.log(Level.SEVERE, "Could not fix carpet bounding box.", ex);
         }
+    }
+
+    public static void fixGlassPanes(final Logger logger, final ProtocolVersion serverVersion) {
+        fixConnectedThinBlockCollisions(logger, serverVersion, "glass pane", material -> material.name().endsWith("_PANE"));
+    }
+
+    public static void fixIronBars(final Logger logger, final ProtocolVersion serverVersion) {
+        fixConnectedThinBlockCollisions(logger, serverVersion, "iron bars", material -> material == Material.IRON_BARS);
+    }
+
+    public static void fixChests(final Logger logger, final ProtocolVersion serverVersion) {
+        try {
+            final Class<?> chestBlockClass = getNMSBlockClass(serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17) ? "ChestBlock" : "BlockChest");
+            final Map<String, Object> chestShapes = new HashMap<>();
+
+            for (Field field : chestBlockClass.getDeclaredFields()) {
+                final String fieldType = field.getType().getSimpleName();
+                if (!Modifier.isStatic(field.getModifiers())
+                    || (!fieldType.contains("VoxelShape") && !fieldType.equals("AxisAlignedBB"))) {
+                    continue;
+                }
+
+                field.setAccessible(true);
+                final Object shape = field.get(null);
+                if (shape == null) {
+                    continue;
+                }
+
+                final String shapeType = identifyChestShape(getBoundingBoxValues(shape));
+                if (shapeType != null && chestShapes.putIfAbsent(shapeType, shape) != null) {
+                    throw new IllegalStateException("Found duplicate " + shapeType + " chest collision shapes");
+                }
+            }
+
+            final String[] shapeTypes = {"SINGLE", "NORTH", "SOUTH", "WEST", "EAST"};
+            if (chestShapes.size() != shapeTypes.length) {
+                throw new IllegalStateException("Could not find all single and double chest collision shapes");
+            }
+
+            int updatedShapes = 0;
+            for (String shapeType : shapeTypes) {
+                final Object shape = chestShapes.get(shapeType);
+                final double[] legacyBounds = getLegacyChestBounds(shapeType);
+                if (!Arrays.equals(getBoundingBoxValues(shape), legacyBounds)) {
+                    setBoundingBox(shape, legacyBounds);
+                    if (!Arrays.equals(getBoundingBoxValues(shape), legacyBounds)) {
+                        throw new IllegalStateException("Could not set legacy bounds for " + shapeType + " chest collision shape");
+                    }
+                    updatedShapes++;
+                }
+            }
+
+            if (updatedShapes == 0) {
+                logger.info("Verified legacy collision shapes for single and double chests.");
+            } else {
+                logger.info("Adjusted " + updatedShapes + " single and double chest collision shapes for legacy clients.");
+            }
+        } catch (Exception ex) {
+            logger.log(Level.SEVERE, "Could not fix chest collision shapes.", ex);
+        }
+    }
+
+    private static void fixConnectedThinBlockCollisions(final Logger logger, final ProtocolVersion serverVersion,
+                                                        final String blockName, final Predicate<Material> materialFilter) {
+        try {
+            final Class<?> blockClass = getNMSBlockClass("Block");
+            final Map<Object, BlockData> connectedBlocks = new IdentityHashMap<>();
+            int matchingMaterials = 0;
+
+            for (Material material : Material.values()) {
+                if (!materialFilter.test(material)) {
+                    continue;
+                }
+                matchingMaterials++;
+
+                try {
+                    final BlockData blockData = Bukkit.createBlockData(material);
+                    final Object connectedBlock = getConnectedBlock(blockData, blockClass);
+                    if (connectedBlock != null) {
+                        connectedBlocks.putIfAbsent(connectedBlock, blockData);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // This material is not available on this server version.
+                }
+            }
+
+            if (connectedBlocks.isEmpty()) {
+                throw new IllegalStateException("Could not find NMS " + blockName + " blocks (checked " + matchingMaterials + " materials)");
+            }
+
+            for (Map.Entry<Object, BlockData> block : connectedBlocks.entrySet()) {
+                if (!replaceConnectedBlockShapes(block.getKey(), block.getValue(), serverVersion, blockClass)) {
+                    throw new IllegalStateException("Could not adjust " + blockName + " shapes for " + block.getKey().getClass().getName());
+                }
+            }
+            logger.info("Adjusted " + blockName + " collision shapes for " + connectedBlocks.size() + " block types.");
+        } catch (Exception ex) {
+            logger.log(Level.SEVERE, "Could not fix " + blockName + " collision shapes.", ex);
+        }
+    }
+
+    private static Object[] createLegacyConnectedBlockShapes(final Object connectedBlock, final BlockData blockData,
+                                                             final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
+        final boolean newerThan1_17 = serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17);
+        final Class<?> voxelShapesClass = newerThan1_17
+            ? Class.forName("net.minecraft.world.phys.shapes.Shapes")
+            : getNMSBlockClass("VoxelShapes");
+        Method boxMethod = ReflectionUtil.findMethod(voxelShapesClass, new String[]{"box", "a"}, double.class, double.class, double.class, double.class, double.class, double.class);
+        if (boxMethod == null) {
+            boxMethod = ReflectionUtil.findMethod(blockClass, new String[]{"box", "a"}, double.class, double.class, double.class, double.class, double.class, double.class);
+        }
+        if (boxMethod == null) {
+            throw new IllegalStateException("Could not find a voxel shape box factory");
+        }
+        boxMethod.setAccessible(true);
+
+        final Class<?> voxelShapeClass = boxMethod.getReturnType();
+        final Method orMethod = ReflectionUtil.findMethod(voxelShapesClass, new String[]{"or", "a"}, voxelShapeClass, voxelShapeClass);
+        if (orMethod == null) {
+            throw new IllegalStateException("Could not find a voxel shape union method");
+        }
+        orMethod.setAccessible(true);
+
+        final Method getState = ReflectionUtil.findMethod(blockData.getClass(), new String[]{"getState"});
+        if (getState == null) {
+            throw new IllegalStateException("Could not get the NMS state from connected block data");
+        }
+        getState.setAccessible(true);
+        final Object defaultState = getState.invoke(blockData);
+        final Method getAabbIndex = findConnectedBlockShapeIndexMethod(connectedBlock.getClass(), defaultState);
+        final Object[] shapes = new Object[16];
+
+        if (!(blockData instanceof MultipleFacing multipleFacing)) {
+            throw new IllegalStateException("Connected block data does not expose connection faces");
+        }
+        final Set<BlockFace> allowedFaces = multipleFacing.getAllowedFaces();
+        final BlockFace[] faces = {BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST};
+
+        for (int mask = 0; mask < shapes.length; mask++) {
+            final BlockData stateData = blockData.clone();
+            if (!(stateData instanceof MultipleFacing connections)) {
+                throw new IllegalStateException("Could not clone connected block data");
+            }
+            final boolean[] connected = new boolean[faces.length];
+            for (int i = 0; i < faces.length; i++) {
+                if (!allowedFaces.contains(faces[i])) {
+                    throw new IllegalStateException("Missing connected block face " + faces[i]);
+                }
+                connected[i] = (mask & 1 << i) != 0;
+                connections.setFace(faces[i], connected[i]);
+            }
+
+            final Object state = getState.invoke(stateData);
+            final int index = ((Number) getAabbIndex.invoke(connectedBlock, state)).intValue();
+            if (index < 0 || index >= shapes.length || shapes[index] != null) {
+                throw new IllegalStateException("Invalid or duplicate connected block collision index " + index);
+            }
+            shapes[index] = createLegacyThinBlockShape(connected, boxMethod, orMethod);
+        }
+
+        for (Object shape : shapes) {
+            if (shape == null) {
+                throw new IllegalStateException("Could not create all connected thin block collision states");
+            }
+        }
+        return shapes;
+    }
+
+    private static Method findConnectedBlockShapeIndexMethod(final Class<?> blockType, final Object state) {
+        Method fallback = null;
+        for (Class<?> currentType = blockType; currentType != null; currentType = currentType.getSuperclass()) {
+            for (Method method : currentType.getDeclaredMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 1
+                    || !method.getParameterTypes()[0].isInstance(state)
+                    || (method.getReturnType() != int.class && method.getReturnType() != Integer.class)) {
+                    continue;
+                }
+                if (method.getName().equals("getAABBIndex") || method.getName().equals("getBoundingBoxIndex") || method.getName().equals("a")) {
+                    method.setAccessible(true);
+                    return method;
+                }
+                if (fallback == null) {
+                    fallback = method;
+                }
+            }
+        }
+        if (fallback != null) {
+            fallback.setAccessible(true);
+            return fallback;
+        }
+        throw new IllegalStateException("Could not find the connected thin block collision state index method");
+    }
+
+    private static Object createLegacyThinBlockShape(final boolean[] connected, final Method boxMethod,
+                                                     final Method orMethod) throws ReflectiveOperationException {
+        final boolean north = connected[0];
+        final boolean east = connected[1];
+        final boolean south = connected[2];
+        final boolean west = connected[3];
+        final boolean anyConnection = north || east || south || west;
+        Object shape = null;
+
+        if ((!west || !east) && anyConnection) {
+            if (west) {
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 0.5D, 1.0D, 0.5625D);
+            } else if (east) {
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.5D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
+            }
+        } else {
+            shape = addThinBlockBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
+        }
+
+        if ((!north || !south) && anyConnection) {
+            if (north) {
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 0.5D);
+            } else if (south) {
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.5D, 0.5625D, 1.0D, 1.0D);
+            }
+        } else {
+            shape = addThinBlockBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 1.0D);
+        }
+
+        return shape;
+    }
+
+    private static Object addThinBlockBox(final Object shape, final Method boxMethod, final Method orMethod,
+                                          final double minX, final double minY, final double minZ,
+                                          final double maxX, final double maxY, final double maxZ) throws ReflectiveOperationException {
+        final Object box = boxMethod.invoke(null, minX, minY, minZ, maxX, maxY, maxZ);
+        return shape == null ? box : orMethod.invoke(null, shape, box);
+    }
+
+    private static Object getConnectedBlock(final BlockData blockData, final Class<?> blockClass) throws ReflectiveOperationException {
+        final Method getState = ReflectionUtil.findMethod(blockData.getClass(), new String[]{"getState"});
+        if (getState != null) {
+            getState.setAccessible(true);
+            final Object state = getState.invoke(blockData);
+            if (state != null) {
+                final Object block = getBlockFromState(state, blockClass);
+                if (block != null) {
+                    return block;
+                }
+            }
+        }
+
+        for (Class<?> dataClass = blockData.getClass(); dataClass != null; dataClass = dataClass.getSuperclass()) {
+            for (Field dataField : dataClass.getDeclaredFields()) {
+                if (Modifier.isStatic(dataField.getModifiers())) {
+                    continue;
+                }
+                dataField.setAccessible(true);
+                final Object state = dataField.get(blockData);
+                if (state == null) {
+                    continue;
+                }
+
+                final Object block = getBlockFromState(state, blockClass);
+                if (block != null) {
+                    return block;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Object getBlockFromState(final Object state, final Class<?> blockClass) throws ReflectiveOperationException {
+        final Method getBlock = ReflectionUtil.findMethod(state.getClass(), new String[]{"getBlock"});
+        if (getBlock != null) {
+            getBlock.setAccessible(true);
+            final Object block = getBlock.invoke(state);
+            if (blockClass.isInstance(block)) {
+                return block;
+            }
+        }
+
+        for (Class<?> stateClass = state.getClass(); stateClass != null; stateClass = stateClass.getSuperclass()) {
+            for (Method stateMethod : stateClass.getDeclaredMethods()) {
+                if (Modifier.isStatic(stateMethod.getModifiers()) || stateMethod.getParameterCount() != 0
+                    || !blockClass.isAssignableFrom(stateMethod.getReturnType())) {
+                    continue;
+                }
+                stateMethod.setAccessible(true);
+                final Object block = stateMethod.invoke(state);
+                if (blockClass.isInstance(block)) {
+                    return block;
+                }
+            }
+            for (Field stateField : stateClass.getDeclaredFields()) {
+                if (Modifier.isStatic(stateField.getModifiers()) || !blockClass.isAssignableFrom(stateField.getType())) {
+                    continue;
+                }
+                stateField.setAccessible(true);
+                final Object block = stateField.get(state);
+                if (blockClass.isInstance(block)) {
+                    return block;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean replaceConnectedBlockShapes(final Object connectedBlock, final BlockData blockData,
+                                                       final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
+        boolean updated = false;
+        boolean collisionShapesUpdated = false;
+        final Object[] legacyShapes = createLegacyConnectedBlockShapes(connectedBlock, blockData, serverVersion, blockClass);
+        final Method getState = ReflectionUtil.findMethod(blockData.getClass(), new String[]{"getState"});
+        getState.setAccessible(true);
+        final Object defaultState = getState.invoke(blockData);
+        final Method getAabbIndex = findConnectedBlockShapeIndexMethod(connectedBlock.getClass(), defaultState);
+
+        for (Class<?> blockType = connectedBlock.getClass(); blockType != null; blockType = blockType.getSuperclass()) {
+            for (Field field : blockType.getDeclaredFields()) {
+                if (field.getType().isArray() && field.getType().getComponentType().getSimpleName().contains("VoxelShape")) {
+                    final boolean collisionShapeField = field.getName().contains("collision");
+                    if (serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17) && !collisionShapeField) {
+                        continue;
+                    }
+                    field.setAccessible(true);
+                    final Object shapes = field.get(Modifier.isStatic(field.getModifiers()) ? null : connectedBlock);
+                    if (shapes != null && Array.getLength(shapes) >= legacyShapes.length) {
+                        for (int i = 0; i < legacyShapes.length; i++) {
+                            Array.set(shapes, i, legacyShapes[i]);
+                        }
+                        updated = true;
+                        collisionShapesUpdated |= collisionShapeField;
+                    }
+                } else if (serverVersion.newerThanOrEqualTo(ProtocolVersion.v26_1)
+                    && field.getName().toLowerCase().contains("collision") && Function.class.isAssignableFrom(field.getType())) {
+                    field.setAccessible(true);
+                    final Object fieldOwner = Modifier.isStatic(field.getModifiers()) ? null : connectedBlock;
+                    final Object value = field.get(fieldOwner);
+                    if (value instanceof Function<?, ?>) {
+                        final Function<Object, Object> replacement = state -> {
+                            try {
+                                final int index = ((Number) getAabbIndex.invoke(connectedBlock, state)).intValue();
+                                if (index < 0 || index >= legacyShapes.length) {
+                                    throw new IllegalStateException("Invalid connected block collision state index " + index);
+                                }
+                                return legacyShapes[index];
+                            } catch (ReflectiveOperationException ex) {
+                                throw new IllegalStateException("Could not read connected block state", ex);
+                            }
+                        };
+                        field.set(fieldOwner, replacement);
+                        updated = true;
+                        collisionShapesUpdated = true;
+                    }
+                }
+            }
+        }
+        return serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17) ? collisionShapesUpdated : updated;
     }
 
     public static void fixLadder(final Logger logger, final ProtocolVersion serverVersion) {
@@ -120,6 +482,54 @@ public class BlockCollisionChanges {
             }
         } catch (Exception ex) {
             logger.log(Level.SEVERE, "Could not fix ladder bounding box.", ex);
+        }
+    }
+
+    static String identifyChestShape(final double[] bounds) {
+        if (bounds == null || bounds.length != 6) {
+            return null;
+        }
+
+        final double epsilon = 1.0E-3;
+        final double minX = bounds[0];
+        final double minZ = bounds[2];
+        final double maxX = bounds[3];
+        final double maxZ = bounds[5];
+        final boolean centeredX = minX > epsilon && maxX < 1.0D - epsilon;
+        final boolean centeredZ = minZ > epsilon && maxZ < 1.0D - epsilon;
+
+        if (centeredX && centeredZ) {
+            return "SINGLE";
+        }
+        if (centeredX && minZ <= epsilon && maxZ < 1.0D - epsilon) {
+            return "NORTH";
+        }
+        if (centeredX && maxZ >= 1.0D - epsilon && minZ > epsilon) {
+            return "SOUTH";
+        }
+        if (minX <= epsilon && centeredZ && maxX < 1.0D - epsilon) {
+            return "WEST";
+        }
+        if (maxX >= 1.0D - epsilon && minX > epsilon && centeredZ) {
+            return "EAST";
+        }
+        return null;
+    }
+
+    private static double[] getLegacyChestBounds(final String shapeType) {
+        switch (shapeType) {
+            case "SINGLE":
+                return new double[]{0.0625D, 0.0D, 0.0625D, 0.9375D, 0.875D, 0.9375D};
+            case "NORTH":
+                return new double[]{0.0625D, 0.0D, 0.0D, 0.9375D, 0.875D, 0.9375D};
+            case "SOUTH":
+                return new double[]{0.0625D, 0.0D, 0.0625D, 0.9375D, 0.875D, 1.0D};
+            case "WEST":
+                return new double[]{0.0D, 0.0D, 0.0625D, 0.9375D, 0.875D, 0.9375D};
+            case "EAST":
+                return new double[]{0.0625D, 0.0D, 0.0625D, 1.0D, 0.875D, 0.9375D};
+            default:
+                throw new IllegalArgumentException("Unknown chest collision shape " + shapeType);
         }
     }
 

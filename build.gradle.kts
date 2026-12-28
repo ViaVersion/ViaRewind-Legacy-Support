@@ -8,6 +8,7 @@ plugins {
 dependencies {
     compileOnly(libs.viaversion.api)
     compileOnly(libs.spigot.api)
+    testImplementation("junit:junit:4.13.2")
 }
 
 tasks {
