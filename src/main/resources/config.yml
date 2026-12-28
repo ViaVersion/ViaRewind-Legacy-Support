@@ -18,6 +18,12 @@ carpet-fix: true
 # Fixes the glass pane collision shape to prevent clients lower than 1.9 from glitching
 glass-pane-fix: true
 #
+# Fixes iron bars collision shapes to prevent clients lower than 1.9 from glitching
+iron-bars-fix: true
+#
+# Fixes chest and double chest collision shapes to prevent clients lower than 1.9 from glitching
+chest-fix: true
+#
 # Fix the ladder bounding box to prevent clients lower than 1.9 from glitching
 ladder-fix: true
 #

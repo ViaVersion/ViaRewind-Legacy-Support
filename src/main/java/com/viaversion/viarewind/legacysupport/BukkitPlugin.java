@@ -102,6 +102,12 @@ public class BukkitPlugin extends JavaPlugin {
         if (serverProtocol.newerThanOrEqualTo(ProtocolVersion.v1_13) && config.getBoolean("glass-pane-fix")) {
             BlockCollisionChanges.fixGlassPanes(getLogger(), serverProtocol);
         }
+        if (serverProtocol.newerThanOrEqualTo(ProtocolVersion.v1_13) && config.getBoolean("iron-bars-fix")) {
+            BlockCollisionChanges.fixIronBars(getLogger(), serverProtocol);
+        }
+        if (serverProtocol.newerThanOrEqualTo(ProtocolVersion.v1_13) && config.getBoolean("chest-fix")) {
+            BlockCollisionChanges.fixChests(getLogger(), serverProtocol);
+        }
         if (config.getBoolean("versioninfo.active")) {
             new VersionInformer(BukkitPlugin.this, config);
         }

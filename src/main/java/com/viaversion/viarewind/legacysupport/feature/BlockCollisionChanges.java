@@ -32,6 +32,7 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.bukkit.Bukkit;
@@ -70,45 +71,106 @@ public class BlockCollisionChanges {
     }
 
     public static void fixGlassPanes(final Logger logger, final ProtocolVersion serverVersion) {
-        try {
-            final Class<?> blockClass = getNMSBlockClass("Block");
-            final Map<Object, BlockData> paneBlocks = new IdentityHashMap<>();
-            int paneMaterials = 0;
+        fixConnectedThinBlockCollisions(logger, serverVersion, "glass pane", material -> material.name().endsWith("_PANE"));
+    }
 
-            for (Material material : Material.values()) {
-                if (!material.name().endsWith("_PANE")) {
+    public static void fixIronBars(final Logger logger, final ProtocolVersion serverVersion) {
+        fixConnectedThinBlockCollisions(logger, serverVersion, "iron bars", material -> material == Material.IRON_BARS);
+    }
+
+    public static void fixChests(final Logger logger, final ProtocolVersion serverVersion) {
+        try {
+            final Class<?> chestBlockClass = getNMSBlockClass(serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17) ? "ChestBlock" : "BlockChest");
+            final Map<String, Object> chestShapes = new HashMap<>();
+
+            for (Field field : chestBlockClass.getDeclaredFields()) {
+                final String fieldType = field.getType().getSimpleName();
+                if (!Modifier.isStatic(field.getModifiers())
+                    || (!fieldType.contains("VoxelShape") && !fieldType.equals("AxisAlignedBB"))) {
                     continue;
                 }
-                paneMaterials++;
+
+                field.setAccessible(true);
+                final Object shape = field.get(null);
+                if (shape == null) {
+                    continue;
+                }
+
+                final String shapeType = identifyChestShape(getBoundingBoxValues(shape));
+                if (shapeType != null && chestShapes.putIfAbsent(shapeType, shape) != null) {
+                    throw new IllegalStateException("Found duplicate " + shapeType + " chest collision shapes");
+                }
+            }
+
+            final String[] shapeTypes = {"SINGLE", "NORTH", "SOUTH", "WEST", "EAST"};
+            if (chestShapes.size() != shapeTypes.length) {
+                throw new IllegalStateException("Could not find all single and double chest collision shapes");
+            }
+
+            int updatedShapes = 0;
+            for (String shapeType : shapeTypes) {
+                final Object shape = chestShapes.get(shapeType);
+                final double[] legacyBounds = getLegacyChestBounds(shapeType);
+                if (!Arrays.equals(getBoundingBoxValues(shape), legacyBounds)) {
+                    setBoundingBox(shape, legacyBounds);
+                    if (!Arrays.equals(getBoundingBoxValues(shape), legacyBounds)) {
+                        throw new IllegalStateException("Could not set legacy bounds for " + shapeType + " chest collision shape");
+                    }
+                    updatedShapes++;
+                }
+            }
+
+            if (updatedShapes == 0) {
+                logger.info("Verified legacy collision shapes for single and double chests.");
+            } else {
+                logger.info("Adjusted " + updatedShapes + " single and double chest collision shapes for legacy clients.");
+            }
+        } catch (Exception ex) {
+            logger.log(Level.SEVERE, "Could not fix chest collision shapes.", ex);
+        }
+    }
+
+    private static void fixConnectedThinBlockCollisions(final Logger logger, final ProtocolVersion serverVersion,
+                                                        final String blockName, final Predicate<Material> materialFilter) {
+        try {
+            final Class<?> blockClass = getNMSBlockClass("Block");
+            final Map<Object, BlockData> connectedBlocks = new IdentityHashMap<>();
+            int matchingMaterials = 0;
+
+            for (Material material : Material.values()) {
+                if (!materialFilter.test(material)) {
+                    continue;
+                }
+                matchingMaterials++;
 
                 try {
                     final BlockData blockData = Bukkit.createBlockData(material);
-                    final Object paneBlock = getPaneBlock(blockData, blockClass);
-                    if (paneBlock != null) {
-                        paneBlocks.putIfAbsent(paneBlock, blockData);
+                    final Object connectedBlock = getConnectedBlock(blockData, blockClass);
+                    if (connectedBlock != null) {
+                        connectedBlocks.putIfAbsent(connectedBlock, blockData);
                     }
                 } catch (IllegalArgumentException ignored) {
                     // This material is not available on this server version.
                 }
             }
 
-            if (paneBlocks.isEmpty()) {
-                throw new IllegalStateException("Could not find NMS glass pane blocks (checked " + paneMaterials + " materials)");
+            if (connectedBlocks.isEmpty()) {
+                throw new IllegalStateException("Could not find NMS " + blockName + " blocks (checked " + matchingMaterials + " materials)");
             }
 
-            for (Map.Entry<Object, BlockData> pane : paneBlocks.entrySet()) {
-                if (!replacePaneShapes(pane.getKey(), pane.getValue(), serverVersion, blockClass)) {
-                    throw new IllegalStateException("Could not adjust glass pane shapes for " + pane.getKey().getClass().getName());
+            for (Map.Entry<Object, BlockData> block : connectedBlocks.entrySet()) {
+                if (!replaceConnectedBlockShapes(block.getKey(), block.getValue(), serverVersion, blockClass)) {
+                    throw new IllegalStateException("Could not adjust " + blockName + " shapes for " + block.getKey().getClass().getName());
                 }
             }
-            logger.info("Adjusted glass pane collision shapes for " + paneBlocks.size() + " block types.");
+            logger.info("Adjusted " + blockName + " collision shapes for " + connectedBlocks.size() + " block types.");
         } catch (Exception ex) {
-            logger.log(Level.SEVERE, "Could not fix glass pane collision shapes.", ex);
+            logger.log(Level.SEVERE, "Could not fix " + blockName + " collision shapes.", ex);
         }
     }
 
-    private static Object[] createLegacyPaneShapes(final Object paneBlock, final BlockData paneData,
-                                                   final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
+    private static Object[] createLegacyConnectedBlockShapes(final Object connectedBlock, final BlockData blockData,
+                                                             final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
         final boolean newerThan1_17 = serverVersion.newerThanOrEqualTo(ProtocolVersion.v1_17);
         final Class<?> voxelShapesClass = newerThan1_17
             ? Class.forName("net.minecraft.world.phys.shapes.Shapes")
@@ -129,55 +191,55 @@ public class BlockCollisionChanges {
         }
         orMethod.setAccessible(true);
 
-        final Method getState = ReflectionUtil.findMethod(paneData.getClass(), new String[]{"getState"});
+        final Method getState = ReflectionUtil.findMethod(blockData.getClass(), new String[]{"getState"});
         if (getState == null) {
-            throw new IllegalStateException("Could not get the NMS state from glass pane block data");
+            throw new IllegalStateException("Could not get the NMS state from connected block data");
         }
         getState.setAccessible(true);
-        final Object defaultState = getState.invoke(paneData);
-        final Method getAabbIndex = findPaneAabbIndexMethod(paneBlock.getClass(), defaultState);
+        final Object defaultState = getState.invoke(blockData);
+        final Method getAabbIndex = findConnectedBlockShapeIndexMethod(connectedBlock.getClass(), defaultState);
         final Object[] shapes = new Object[16];
 
-        if (!(paneData instanceof MultipleFacing multipleFacing)) {
-            throw new IllegalStateException("Glass pane block data does not expose connection faces");
+        if (!(blockData instanceof MultipleFacing multipleFacing)) {
+            throw new IllegalStateException("Connected block data does not expose connection faces");
         }
         final Set<BlockFace> allowedFaces = multipleFacing.getAllowedFaces();
         final BlockFace[] faces = {BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST};
 
         for (int mask = 0; mask < shapes.length; mask++) {
-            final BlockData stateData = paneData.clone();
+            final BlockData stateData = blockData.clone();
             if (!(stateData instanceof MultipleFacing connections)) {
-                throw new IllegalStateException("Could not clone glass pane connection data");
+                throw new IllegalStateException("Could not clone connected block data");
             }
             final boolean[] connected = new boolean[faces.length];
             for (int i = 0; i < faces.length; i++) {
                 if (!allowedFaces.contains(faces[i])) {
-                    throw new IllegalStateException("Missing glass pane connection face " + faces[i]);
+                    throw new IllegalStateException("Missing connected block face " + faces[i]);
                 }
                 connected[i] = (mask & 1 << i) != 0;
                 connections.setFace(faces[i], connected[i]);
             }
 
             final Object state = getState.invoke(stateData);
-            final int index = ((Number) getAabbIndex.invoke(paneBlock, state)).intValue();
+            final int index = ((Number) getAabbIndex.invoke(connectedBlock, state)).intValue();
             if (index < 0 || index >= shapes.length || shapes[index] != null) {
-                throw new IllegalStateException("Invalid or duplicate glass pane collision index " + index);
+                throw new IllegalStateException("Invalid or duplicate connected block collision index " + index);
             }
-            shapes[index] = createLegacyPaneShape(connected, boxMethod, orMethod);
+            shapes[index] = createLegacyThinBlockShape(connected, boxMethod, orMethod);
         }
 
         for (Object shape : shapes) {
             if (shape == null) {
-                throw new IllegalStateException("Could not create all glass pane collision states");
+                throw new IllegalStateException("Could not create all connected thin block collision states");
             }
         }
         return shapes;
     }
 
-    private static Method findPaneAabbIndexMethod(final Class<?> paneClass, final Object state) {
+    private static Method findConnectedBlockShapeIndexMethod(final Class<?> blockType, final Object state) {
         Method fallback = null;
-        for (Class<?> blockType = paneClass; blockType != null; blockType = blockType.getSuperclass()) {
-            for (Method method : blockType.getDeclaredMethods()) {
+        for (Class<?> currentType = blockType; currentType != null; currentType = currentType.getSuperclass()) {
+            for (Method method : currentType.getDeclaredMethods()) {
                 if (Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 1
                     || !method.getParameterTypes()[0].isInstance(state)
                     || (method.getReturnType() != int.class && method.getReturnType() != Integer.class)) {
@@ -196,11 +258,11 @@ public class BlockCollisionChanges {
             fallback.setAccessible(true);
             return fallback;
         }
-        throw new IllegalStateException("Could not find the glass pane collision state index method");
+        throw new IllegalStateException("Could not find the connected thin block collision state index method");
     }
 
-    private static Object createLegacyPaneShape(final boolean[] connected, final Method boxMethod,
-                                                final Method orMethod) throws ReflectiveOperationException {
+    private static Object createLegacyThinBlockShape(final boolean[] connected, final Method boxMethod,
+                                                     final Method orMethod) throws ReflectiveOperationException {
         final boolean north = connected[0];
         final boolean east = connected[1];
         final boolean south = connected[2];
@@ -210,35 +272,35 @@ public class BlockCollisionChanges {
 
         if ((!west || !east) && anyConnection) {
             if (west) {
-                shape = addPaneBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 0.5D, 1.0D, 0.5625D);
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 0.5D, 1.0D, 0.5625D);
             } else if (east) {
-                shape = addPaneBox(shape, boxMethod, orMethod, 0.5D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.5D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
             }
         } else {
-            shape = addPaneBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
+            shape = addThinBlockBox(shape, boxMethod, orMethod, 0.0D, 0.0D, 0.4375D, 1.0D, 1.0D, 0.5625D);
         }
 
         if ((!north || !south) && anyConnection) {
             if (north) {
-                shape = addPaneBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 0.5D);
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 0.5D);
             } else if (south) {
-                shape = addPaneBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.5D, 0.5625D, 1.0D, 1.0D);
+                shape = addThinBlockBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.5D, 0.5625D, 1.0D, 1.0D);
             }
         } else {
-            shape = addPaneBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 1.0D);
+            shape = addThinBlockBox(shape, boxMethod, orMethod, 0.4375D, 0.0D, 0.0D, 0.5625D, 1.0D, 1.0D);
         }
 
         return shape;
     }
 
-    private static Object addPaneBox(final Object shape, final Method boxMethod, final Method orMethod,
-                                     final double minX, final double minY, final double minZ,
-                                     final double maxX, final double maxY, final double maxZ) throws ReflectiveOperationException {
+    private static Object addThinBlockBox(final Object shape, final Method boxMethod, final Method orMethod,
+                                          final double minX, final double minY, final double minZ,
+                                          final double maxX, final double maxY, final double maxZ) throws ReflectiveOperationException {
         final Object box = boxMethod.invoke(null, minX, minY, minZ, maxX, maxY, maxZ);
         return shape == null ? box : orMethod.invoke(null, shape, box);
     }
 
-    private static Object getPaneBlock(final BlockData blockData, final Class<?> blockClass) throws ReflectiveOperationException {
+    private static Object getConnectedBlock(final BlockData blockData, final Class<?> blockClass) throws ReflectiveOperationException {
         final Method getState = ReflectionUtil.findMethod(blockData.getClass(), new String[]{"getState"});
         if (getState != null) {
             getState.setAccessible(true);
@@ -307,17 +369,17 @@ public class BlockCollisionChanges {
         return null;
     }
 
-    private static boolean replacePaneShapes(final Object paneBlock, final BlockData paneData,
-                                             final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
+    private static boolean replaceConnectedBlockShapes(final Object connectedBlock, final BlockData blockData,
+                                                       final ProtocolVersion serverVersion, final Class<?> blockClass) throws ReflectiveOperationException {
         boolean updated = false;
         boolean collisionShapesUpdated = false;
-        final Object[] legacyShapes = createLegacyPaneShapes(paneBlock, paneData, serverVersion, blockClass);
-        final Method getState = ReflectionUtil.findMethod(paneData.getClass(), new String[]{"getState"});
+        final Object[] legacyShapes = createLegacyConnectedBlockShapes(connectedBlock, blockData, serverVersion, blockClass);
+        final Method getState = ReflectionUtil.findMethod(blockData.getClass(), new String[]{"getState"});
         getState.setAccessible(true);
-        final Object defaultState = getState.invoke(paneData);
-        final Method getAabbIndex = findPaneAabbIndexMethod(paneBlock.getClass(), defaultState);
+        final Object defaultState = getState.invoke(blockData);
+        final Method getAabbIndex = findConnectedBlockShapeIndexMethod(connectedBlock.getClass(), defaultState);
 
-        for (Class<?> blockType = paneBlock.getClass(); blockType != null; blockType = blockType.getSuperclass()) {
+        for (Class<?> blockType = connectedBlock.getClass(); blockType != null; blockType = blockType.getSuperclass()) {
             for (Field field : blockType.getDeclaredFields()) {
                 if (field.getType().isArray() && field.getType().getComponentType().getSimpleName().contains("VoxelShape")) {
                     final boolean collisionShapeField = field.getName().contains("collision");
@@ -325,7 +387,7 @@ public class BlockCollisionChanges {
                         continue;
                     }
                     field.setAccessible(true);
-                    final Object shapes = field.get(Modifier.isStatic(field.getModifiers()) ? null : paneBlock);
+                    final Object shapes = field.get(Modifier.isStatic(field.getModifiers()) ? null : connectedBlock);
                     if (shapes != null && Array.getLength(shapes) >= legacyShapes.length) {
                         for (int i = 0; i < legacyShapes.length; i++) {
                             Array.set(shapes, i, legacyShapes[i]);
@@ -336,18 +398,18 @@ public class BlockCollisionChanges {
                 } else if (serverVersion.newerThanOrEqualTo(ProtocolVersion.v26_1)
                     && field.getName().toLowerCase().contains("collision") && Function.class.isAssignableFrom(field.getType())) {
                     field.setAccessible(true);
-                    final Object fieldOwner = Modifier.isStatic(field.getModifiers()) ? null : paneBlock;
+                    final Object fieldOwner = Modifier.isStatic(field.getModifiers()) ? null : connectedBlock;
                     final Object value = field.get(fieldOwner);
                     if (value instanceof Function<?, ?>) {
                         final Function<Object, Object> replacement = state -> {
                             try {
-                                final int index = ((Number) getAabbIndex.invoke(paneBlock, state)).intValue();
+                                final int index = ((Number) getAabbIndex.invoke(connectedBlock, state)).intValue();
                                 if (index < 0 || index >= legacyShapes.length) {
-                                    throw new IllegalStateException("Invalid glass pane collision state index " + index);
+                                    throw new IllegalStateException("Invalid connected block collision state index " + index);
                                 }
                                 return legacyShapes[index];
                             } catch (ReflectiveOperationException ex) {
-                                throw new IllegalStateException("Could not read glass pane connections", ex);
+                                throw new IllegalStateException("Could not read connected block state", ex);
                             }
                         };
                         field.set(fieldOwner, replacement);
@@ -420,6 +482,54 @@ public class BlockCollisionChanges {
             }
         } catch (Exception ex) {
             logger.log(Level.SEVERE, "Could not fix ladder bounding box.", ex);
+        }
+    }
+
+    static String identifyChestShape(final double[] bounds) {
+        if (bounds == null || bounds.length != 6) {
+            return null;
+        }
+
+        final double epsilon = 1.0E-3;
+        final double minX = bounds[0];
+        final double minZ = bounds[2];
+        final double maxX = bounds[3];
+        final double maxZ = bounds[5];
+        final boolean centeredX = minX > epsilon && maxX < 1.0D - epsilon;
+        final boolean centeredZ = minZ > epsilon && maxZ < 1.0D - epsilon;
+
+        if (centeredX && centeredZ) {
+            return "SINGLE";
+        }
+        if (centeredX && minZ <= epsilon && maxZ < 1.0D - epsilon) {
+            return "NORTH";
+        }
+        if (centeredX && maxZ >= 1.0D - epsilon && minZ > epsilon) {
+            return "SOUTH";
+        }
+        if (minX <= epsilon && centeredZ && maxX < 1.0D - epsilon) {
+            return "WEST";
+        }
+        if (maxX >= 1.0D - epsilon && minX > epsilon && centeredZ) {
+            return "EAST";
+        }
+        return null;
+    }
+
+    private static double[] getLegacyChestBounds(final String shapeType) {
+        switch (shapeType) {
+            case "SINGLE":
+                return new double[]{0.0625D, 0.0D, 0.0625D, 0.9375D, 0.875D, 0.9375D};
+            case "NORTH":
+                return new double[]{0.0625D, 0.0D, 0.0D, 0.9375D, 0.875D, 0.9375D};
+            case "SOUTH":
+                return new double[]{0.0625D, 0.0D, 0.0625D, 0.9375D, 0.875D, 1.0D};
+            case "WEST":
+                return new double[]{0.0D, 0.0D, 0.0625D, 0.9375D, 0.875D, 0.9375D};
+            case "EAST":
+                return new double[]{0.0625D, 0.0D, 0.0625D, 1.0D, 0.875D, 0.9375D};
+            default:
+                throw new IllegalArgumentException("Unknown chest collision shape " + shapeType);
         }
     }
 

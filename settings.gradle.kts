@@ -8,6 +8,7 @@ plugins {
 
 dependencyResolutionManagement {
     repositories {
+        mavenCentral()
         maven("https://repo.viaversion.com")
         maven("https://hub.spigotmc.org/nexus/content/repositories/snapshots/")
     }
